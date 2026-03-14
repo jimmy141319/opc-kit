@@ -2,41 +2,36 @@
 body{
 font-family:Arial, Helvetica, sans-serif;
 margin:0;
-background:#0b1220;
+background:#0a0f1f;
 color:white;
 text-align:center;
 }
 
-header{
-padding:80px 20px;
+.hero{
+padding:100px 20px;
 background:linear-gradient(135deg,#2563eb,#f97316);
 }
 
-h1{
-font-size:48px;
-margin-bottom:10px;
-}
-
-section{
+.section{
 padding:60px 20px;
 max-width:900px;
 margin:auto;
 }
 
 .card{
-background:#111a2e;
+background:#121a35;
 padding:25px;
-border-radius:10px;
 margin:20px 0;
+border-radius:10px;
 }
 
 .btn{
 display:inline-block;
 margin-top:20px;
-padding:12px 24px;
+padding:14px 28px;
 background:white;
 color:#111;
-border-radius:6px;
+border-radius:8px;
 text-decoration:none;
 font-weight:bold;
 }

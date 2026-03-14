@@ -1,2 +1,2 @@
 
-console.log("OPC Kit site loaded");
+console.log("OPC Kit V3 loaded");
