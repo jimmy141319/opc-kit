@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Jimmy Auto Voice
 // @namespace    jimmy.local.autovoice
-// @version      0.2.0
+// @version      0.2.1
 // @description  Read only new completed ChatGPT replies using local device speech.
 // @match        https://chatgpt.com/*
 // @run-at       document-idle
@@ -104,25 +104,51 @@
       route=location.pathname; enabled=false;cancel();seen.clear();markExisting();start.textContent='啟動＋測音';setStatus('已切換對話；請停車後重新啟動');return;
     }
     if(!enabled) return;
-    const all=nodes(), newest=all.at(-1);
+    const all=nodes(), newest=all[all.length-1];
     if(!newest) return;
-    // Never replay history and process only latest assistant turn.
-    for(const n of all.slice(0,-1)) seen.add(id(n));
-    const key=id(newest);
-    if(seen.has(key)) return;
-    const text=messageText(newest); if(!text) return;
-    const now=Date.now(), prior=records.get(key);
-    if(!prior||prior.text!==text||busy()){
-      records.clear();records.set(key,{text,stableAt:now});return;
+    // Track only messages observed as newest. Keep earlier candidates while
+    // speech is occupied, but recheck the live DOM before handing off audio.
+    const live=new Map(all.map(n=>[id(n),n]));
+    for(const key of records.keys()) if(!live.has(key)) records.delete(key);
+    for(const n of all.slice(0,-1)) if(!records.has(id(n))) seen.add(id(n));
+    const latest=id(newest);
+    if(!seen.has(latest) && !records.has(latest)) records.set(latest,null);
+    const now=Date.now(), generating=busy();
+    for(const [key,prior] of records){
+      const n=live.get(key), text=messageText(n);
+      if(!prior || prior.text!==text || (key===latest && generating)){
+        records.set(key,{text,stableAt:now});
+      }
     }
-    if(now-prior.stableAt<DELAY || speaking) return;
-    // Require a completed turn's native action area. Fail closed on UI changes.
+    if(speaking || generating) return;
+    for(const [key,{text,stableAt}] of records){
+      if(!text) continue;
+      if(now-stableAt<DELAY) return;
+      const n=live.get(key);
+      if(!completed(n)){
+        if(key===latest) setStatus('等待回覆完成或介面辨識');
+        else {seen.add(key);records.delete(key);}
+        continue;
+      }
+      seen.add(key);records.delete(key);speak(text);return;
+    }
+  }
+  function completed(newest){
     const turn=newest.closest('article,[data-testid^="conversation-turn"]')||newest.parentElement?.parentElement;
     const complete=turn?.querySelector('button[data-testid="copy-turn-action-button"],button[data-testid="good-response-turn-action-button"],button[aria-label="Copy"],button[aria-label="複製"],button[aria-label="复制"],button[aria-label="Read aloud"],button[aria-label="朗讀"],button[aria-label="朗读"]');
-    if(!complete){setStatus('等待回覆完成或介面辨識');return;}
-    seen.add(key);records.delete(key);speak(text);
+    return !!complete;
   }
-  const timer=setInterval(tick,400);
+  let timer=setInterval(tick,400);
   document.addEventListener('visibilitychange',()=>{if(document.hidden && enabled)playbackFailed('頁面已離開前景；請停車後重新啟動');});
-  window.addEventListener('pagehide',()=>{clearInterval(timer);cancel();},{once:true});
+  window.addEventListener('pagehide',()=>{
+    clearInterval(timer);timer=null;
+    if(enabled) playbackFailed('已暫停');
+    records.clear();
+  });
+  window.addEventListener('pageshow',()=>{
+    if(timer!==null) return;
+    route=location.pathname;
+    seen.clear();markExisting();
+    timer=setInterval(tick,400);
+  });
 })();
