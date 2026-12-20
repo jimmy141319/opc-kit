@@ -22,14 +22,15 @@ function fixture(){
  const body=new Element('body'), turns=[], events={};let busy=false,voiceAvailable=true,playback='normal';
  const document={body,hidden:false,getElementById:()=>null,createElement:t=>new Element(t),createTextNode:t=>new Element('#text'),querySelectorAll:()=>turns.map(t=>t.msg),querySelector:()=>busy?{}:null,addEventListener:(k,fn)=>events[k]=fn};
  const loc={pathname:'/c/test'};
+ let held, cancels=0;
  const synth={getVoices:()=>voiceAvailable?[{localService:true,lang:'zh-TW',name:'mock'}]:[{localService:false,lang:'zh-TW'}],
- cancel(){},speak(u){spoken.push(u.text);if(playback==='silent')return;clock.setTimeout(()=>{if(playback==='error')u.onerror?.();else{u.onstart?.();u.onend?.();}},10);}};
- const window={speechSynthesis:synth,SpeechSynthesisUtterance:function(t){this.text=t},addEventListener(){}};window.top=window.self=window;
+ cancel(){cancels++},speak(u){spoken.push(u.text);if(playback==='hold'){held=u;u.onstart();return;}if(playback==='silent')return;clock.setTimeout(()=>{if(playback==='error')u.onerror?.();else{u.onstart?.();u.onend?.();}},10);}};
+ const window={speechSynthesis:synth,SpeechSynthesisUtterance:function(t){this.text=t},addEventListener:(k,fn)=>events[k]=fn};window.top=window.self=window;
  function turn(id,text,complete=true){const a=new Element('article'),m=new Element('div');m.attrs['data-message-id']=id;m.markdown=new Element('div');m.markdown.textContent=text;a.complete=complete;a.append(m);turns.push({a,msg:m});return {a,m};}
  turn('old','歷史訊息');
  vm.runInNewContext(script,{window,document,location:loc,Date:{now:()=>now},...clock,console});
  const panel=body.children.at(-1);const [,status,start,stop]=panel.children;
- return {advance,spoken,status,start,stop,turn,loc,document,events,setBusy:v=>busy=v,setVoice:v=>voiceAvailable=v,setPlayback:v=>playback=v};
+ return {finish:()=>held.onend(),cancels:()=>cancels,advance,spoken,status,start,stop,turn,loc,document,events,setBusy:v=>busy=v,setVoice:v=>voiceAvailable=v,setPlayback:v=>playback=v};
 }
 function test(name,fn){fn();console.log('PASS '+name);}
 test('initial history stays silent',()=>{let f=fixture();f.advance(5000);assert.equal(f.spoken.length,0)});
@@ -43,4 +44,26 @@ test('speech rejection stops and reports error',()=>{let f=fixture();f.start.cli
 test('silent playback timeout stops automatically',()=>{let f=fixture();f.setPlayback('silent');f.start.click();f.advance(9000);assert.match(f.status.textContent,/播放未成功/);f.turn('new','不讀');f.advance(3500);assert.equal(f.spoken.length,1)});
 test('leaving foreground pauses',()=>{let f=fixture();f.start.click();f.advance(100);f.document.hidden=true;f.events.visibilitychange();f.turn('new','不讀');f.advance(3500);assert.equal(f.spoken.length,1);assert.match(f.status.textContent,/離開前景/)});
 test('very long reply breaks into consecutive chunks',()=>{let f=fixture();f.start.click();f.advance(100);let t='這是一個長句。'.repeat(100);f.turn('long',t);f.advance(3500);assert.ok(f.spoken.length>3);assert.equal(f.spoken.slice(1).join(''),t);assert.ok(f.spoken.slice(1).every(x=>x.length<=180))});
-console.log('11/11 fixture cases passed; real browser and iOS audio are NOT verified.');
+test('one activation, three replies in order even if first is still playing',()=>{
+ const f=fixture();f.start.click();f.advance(100);f.setPlayback('hold');
+ for(let i=1;i<=3;i++){f.turn('r'+i,'回覆'+i);f.advance(3600);}
+ assert.deepEqual(f.spoken.slice(1),['回覆1']);
+ f.setPlayback('normal');f.finish();f.advance(4000);
+ assert.deepEqual(f.spoken.slice(1),['回覆1','回覆2','回覆3']);
+ f.stop.click();f.turn('r4','停止後');f.advance(5000);assert.equal(f.spoken.length,4);
+});
+test('stop cancels active audio, discards queued replies and ignores late end',()=>{
+ const f=fixture();f.start.click();f.advance(100);f.setPlayback('hold');
+ f.turn('one','測'.repeat(390));f.advance(3600);f.turn('two','排隊');f.advance(3600);
+ const before=f.cancels();f.stop.click();assert.ok(f.cancels()>before);
+ f.finish();f.turn('three','停止後');f.advance(130000);
+ assert.equal(f.spoken.length,2);assert.equal(f.status.textContent,'已停止');
+ f.setPlayback('normal');f.start.click();f.advance(4000);assert.equal(f.spoken.length,3);
+});
+test('cache restore stays silent, then one activation restores detection',()=>{
+ const f=fixture();f.start.click();f.advance(100);f.events.pagehide({persisted:true});
+ f.events.pageshow?.({persisted:true});f.turn('hidden','略過');f.advance(3600);
+ assert.equal(f.spoken.length,1);f.start.click();f.advance(100);
+ f.turn('later','恢復後');f.advance(3600);assert.equal(f.spoken.at(-1),'恢復後');
+});
+console.log('14 fixture cases passed. No actual audio or iOS verification.');
