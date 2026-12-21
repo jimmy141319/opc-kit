@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Jimmy Auto Voice
 // @namespace    jimmy.local.autovoice
-// @version      0.2.1
+// @version      0.2.2
 // @description  Read only new completed ChatGPT replies using local device speech.
 // @match        https://chatgpt.com/*
 // @run-at       document-idle
@@ -47,9 +47,14 @@
     return nodeIds.get(n);
   }
   function messageText(n) {
-    const content=n.querySelector('.markdown,[data-testid="message-content"]') || n;
+    // Keep sibling content blocks in document order, without reading nested matches twice.
+    const blocks=[...n.querySelectorAll('.markdown,[data-testid="message-content"]')];
+    const roots=blocks.filter(block=>!blocks.some(other=>other!==block && other.contains(block)));
+    return (roots.length ? roots : [n]).filter(block=>!block.closest('[hidden],[aria-hidden="true"]')).map(blockText).filter(Boolean).join(' ');
+  }
+  function blockText(content) {
     const copy=content.cloneNode(true);
-    copy.querySelectorAll('button,script,style,svg,nav,[aria-hidden="true"],[role="button"],pre').forEach(x=>x.remove());
+    copy.querySelectorAll('button,script,style,svg,nav,[hidden],[aria-hidden="true"],[role="button"],pre').forEach(x=>x.remove());
     copy.querySelectorAll('p,li,h1,h2,h3,h4,td,th,blockquote,br').forEach(x=>x.append(document.createTextNode(' ')));
     return (copy.textContent||'').replace(/https?:\/\/[^\s]+/g,'網址略').replace(/\s+/g,' ').trim();
   }
@@ -60,7 +65,7 @@
   function localVoice() {
     const local=(synth?.getVoices()||[]).filter(v=>v.localService===true);
     const normalized=locale.toLowerCase();
-    return local.find(v=>v.lang.toLowerCase()===normalized) || local.find(v=>v.lang.toLowerCase().startsWith(normalized.split('-')[0]));
+    return local.find(v=>v.lang.toLowerCase().replace(/_/g,'-')===normalized);
   }
   function chunks(text) {
     const result=[]; let remaining=text;
@@ -80,10 +85,15 @@
   function speak(text,test=false){
     if(!synth||!Utterance) { playbackFailed('此瀏覽器不支援朗讀'); return; }
     const voice=localVoice();
-    if(!voice) { playbackFailed('未找到裝置本機語音，請檢查 iPhone 語音設定'); return; }
+    if(!voice) { playbackFailed('本機 '+locale+' 語音不可用，已停止'); return; }
     cancel();const current=generation, parts=chunks(text); let i=0; speaking=true;
     function next(){
       if(current!==generation) return;
+      // A navigation can happen between two polls, including during onend.
+      if(document.hidden || location.pathname!==route){
+        playbackFailed('已離開原對話或前景，已停止');
+        return;
+      }
       if(i>=parts.length){speaking=false;setStatus(enabled?'等待下一則回覆':'已停止');return;}
       const u=new Utterance(parts[i++]);u.voice=voice;u.lang=voice.lang;u.rate=0.95;
       const fail=()=>{if(current===generation)playbackFailed('播放未成功；請停車後重新測音');};
@@ -97,7 +107,11 @@
   }
   start.addEventListener('click',()=>{if(enabled){enabled=false;cancel();markExisting();start.textContent='啟動＋測音';setStatus('已暫停');return;}markExisting();enabled=true;start.textContent='暫停';speak('Jimmy 自動朗讀已啟動。下一則新回覆完成後，會嘗試自動朗讀。',true);});
   stop.addEventListener('click',()=>{enabled=false;cancel();markExisting();start.textContent='啟動＋測音';setStatus('已停止');});
-  select.addEventListener('change',()=>{ locale=select.value; });
+  select.addEventListener('change',()=>{
+    locale=select.value;
+    if(enabled) playbackFailed('語言已切換，已停止');
+    else setStatus('未啟動');
+  });
   markExisting();
   function tick(){
     if(location.pathname!==route){
