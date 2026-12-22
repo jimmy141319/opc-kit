@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Jimmy Auto Voice
 // @namespace    jimmy.local.autovoice
-// @version      0.2.2
+// @version      0.2.3
 // @description  Read only new completed ChatGPT replies using local device speech.
 // @match        https://chatgpt.com/*
 // @run-at       document-idle
@@ -16,8 +16,8 @@
   const DELAY = 2200;
   const seen = new Set();
   const records = new Map();
-  const nodeIds = new WeakMap();
-  let nextId = 0, route = location.pathname, enabled = false, generation = 0, speaking = false, watchdog = null;
+  let boundary = null, lastTurn = null;
+  let route = location.pathname, enabled = false, generation = 0, speaking = false, watchdog = null;
   let status = '未啟動';
   let locale = 'zh-TW';
 
@@ -38,13 +38,19 @@
   function setStatus(s){ status=s; info.textContent=s; }
   setStatus(status);
   function nodes() {
-    return [...document.querySelectorAll('[data-message-author-role="assistant"]')].filter(n=>!n.closest('[hidden],[aria-hidden="true"]') && n.getClientRects().length);
+    return [...document.querySelectorAll('[data-message-author-role="assistant"]')];
+  }
+  function visible(n) {
+    return !n.closest('[hidden],[aria-hidden="true"]') && n.getClientRects().length;
   }
   function id(n) {
-    const own=n.getAttribute('data-message-id') || n.closest('[data-message-id]')?.getAttribute('data-message-id');
-    if(own) return own;
-    if(!nodeIds.has(n)) nodeIds.set(n,'element-'+(++nextId));
-    return nodeIds.get(n);
+    // An element reference is not a message identity across DOM remounts.
+    return n.getAttribute('data-message-id') || n.closest('[data-message-id]')?.getAttribute('data-message-id');
+  }
+  function turnNumber(n) {
+    const turn=n.closest('[data-testid^="conversation-turn-"]');
+    const match=/^conversation-turn-([0-9]+)$/.exec(turn?.getAttribute('data-testid') || '');
+    return match ? Number(match[1]) : null;
   }
   function messageText(n) {
     // Keep sibling content blocks in document order, without reading nested matches twice.
@@ -61,7 +67,36 @@
   function busy(){
     return !!document.querySelector('button[data-testid="stop-button"],button[aria-label="Stop generating"],button[aria-label="Stop streaming"],button[aria-label="停止生成"],button[aria-label="停止產生"],button[aria-label="停止回覆"],button[aria-label="停止回應"]');
   }
-  function markExisting() { for (const n of nodes()) seen.add(id(n)); records.clear(); }
+  function markExisting() {
+    records.clear(); seen.clear();
+    const all=nodes();
+    // Include hidden history in the baseline, but anchor to the visible tail.
+    for(const n of all) { const key=id(n); if(key) seen.add(key); }
+    const tail=all.filter(visible).pop();
+    boundary=tail && id(tail);
+    lastTurn=tail ? turnNumber(tail) : null;
+  }
+  function track(all) {
+    // Only accept a suffix after a known same-session message. If the
+    // anchor is virtualized away, wait for it instead of guessing by text.
+    const keys=all.map(id);
+    const index=keys.lastIndexOf(boundary);
+    if(index<0) return;
+    for(let i=0;i<=index;i++) if(keys[i]) seen.add(keys[i]);
+    for(let i=index+1;i<all.length;i++){
+      const key=keys[i];
+      if(!key) break; // Wait for a stable ID before advancing past this node.
+      if(seen.has(key)) continue;
+      const turn=turnNumber(all[i]);
+      if(turn!==null && lastTurn!==null && turn<lastTurn) {
+        seen.add(key); continue;
+      }
+      seen.add(key);
+      records.set(key,null);
+      boundary=key;
+      if(turn!==null) lastTurn=turn;
+    }
+  }
   function localVoice() {
     const local=(synth?.getVoices()||[]).filter(v=>v.localService===true);
     const normalized=locale.toLowerCase();
@@ -105,7 +140,11 @@
     }
     next();
   }
-  start.addEventListener('click',()=>{if(enabled){enabled=false;cancel();markExisting();start.textContent='啟動＋測音';setStatus('已暫停');return;}markExisting();enabled=true;start.textContent='暫停';speak('Jimmy 自動朗讀已啟動。下一則新回覆完成後，會嘗試自動朗讀。',true);});
+  start.addEventListener('click',()=>{if(enabled){enabled=false;cancel();markExisting();start.textContent='啟動＋測音';setStatus('已暫停');return;}markExisting();
+    if(!boundary || location.pathname!==route || document.hidden){
+      setStatus('等待原對話載入，尚未啟動');return;
+    }
+    enabled=true;start.textContent='暫停';speak('Jimmy 自動朗讀已啟動。下一則新回覆完成後，會嘗試自動朗讀。',true);});
   stop.addEventListener('click',()=>{enabled=false;cancel();markExisting();start.textContent='啟動＋測音';setStatus('已停止');});
   select.addEventListener('change',()=>{
     locale=select.value;
@@ -118,33 +157,29 @@
       route=location.pathname; enabled=false;cancel();seen.clear();markExisting();start.textContent='啟動＋測音';setStatus('已切換對話；請停車後重新啟動');return;
     }
     if(!enabled) return;
-    const all=nodes(), newest=all[all.length-1];
-    if(!newest) return;
-    // Track only messages observed as newest. Keep earlier candidates while
-    // speech is occupied, but recheck the live DOM before handing off audio.
+    if(document.hidden){ playbackFailed('頁面已離開前景，已停止'); return; }
+    const all=nodes().filter(visible);
+    track(all);
     const live=new Map(all.map(n=>[id(n),n]));
-    for(const key of records.keys()) if(!live.has(key)) records.delete(key);
-    for(const n of all.slice(0,-1)) if(!records.has(id(n))) seen.add(id(n));
-    const latest=id(newest);
-    if(!seen.has(latest) && !records.has(latest)) records.set(latest,null);
+    const latest=boundary;
     const now=Date.now(), generating=busy();
     for(const [key,prior] of records){
-      const n=live.get(key), text=messageText(n);
+      const n=live.get(key);
+      if(!n){ records.set(key,null); continue; }
+      const text=messageText(n);
       if(!prior || prior.text!==text || (key===latest && generating)){
         records.set(key,{text,stableAt:now});
       }
     }
     if(speaking || generating) return;
-    for(const [key,{text,stableAt}] of records){
-      if(!text) continue;
-      if(now-stableAt<DELAY) return;
-      const n=live.get(key);
-      if(!completed(n)){
-        if(key===latest) setStatus('等待回覆完成或介面辨識');
-        else {seen.add(key);records.delete(key);}
-        continue;
+    for(const [key,record] of records){
+      // A pending earlier reply must never be discarded just because a
+      // later one already has completion controls.
+      if(!record || !record.text || now-record.stableAt<DELAY) return;
+      if(!completed(live.get(key))){
+        setStatus('等待回覆完成或介面辨識');return;
       }
-      seen.add(key);records.delete(key);speak(text);return;
+      records.delete(key);speak(record.text);return;
     }
   }
   function completed(newest){
